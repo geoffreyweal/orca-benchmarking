@@ -7,6 +7,7 @@
 #   * Produces a single interactive HTML dashboard containing:
 #       - CPU efficiency
 #       - Memory usage (GB)
+#       - Electronic (SCF) steps per core-hour
 #       - Time-based scaling plots
 #       - Ideal-time reference lines
 #       - Speedup plots with ideal reference
@@ -55,9 +56,11 @@ def parse_orca_output(path):
       * Mean DIIS iteration time
       * Mean SOSCF iteration time
       * Mean geometry-iteration time
+      * Mean SCF iteration time over all DIIS and SOSCF iterations together,
+        i.e. the mean time of one electronic step
 
     Returns:
-        (diis_mean, soscf_mean, geom_mean)
+        (diis_mean, soscf_mean, geom_mean, scf_mean)
         Each value may be None if the data are absent.
     """
 
@@ -114,7 +117,7 @@ def parse_orca_output(path):
     # Helper: return mean or None
     mean = lambda v: statistics.mean(v) if v else None
 
-    return mean(diis), mean(soscf), mean(geom)
+    return mean(diis), mean(soscf), mean(geom), mean(diis + soscf)
 
 
 # ------------------------------------------------------------
@@ -213,13 +216,19 @@ def main():
             continue
 
         # Parse ORCA timings
-        diis, soscf, geom = parse_orca_output(orca_out)
+        diis, soscf, geom, scf = parse_orca_output(orca_out)
 
         # Parse SLURM accounting
         elapsed, cpu, rss_gb = parse_sacct_data(run_sacct(jobid, cores))
 
         # CPU efficiency (%)
         cpu_eff = (cpu / (elapsed * cores)) * 100.0
+
+        # Work per unit of allocation: electronic (SCF) steps per core-hour.
+        # Every run does the same calculation, so the highest value is the
+        # core count that gets the most SCF iterations out of each core-hour
+        # charged. Unlike speedup, it needs no 1-core run.
+        scf_steps_per_core_hour = 3600.0 / (scf * cores) if scf else None
 
         results.append(dict(
             cores=cores,
@@ -228,6 +237,8 @@ def main():
             diis_time=diis,
             soscf_time=soscf,
             geom_time=geom,
+            scf_time=scf,
+            scf_steps_per_core_hour=scf_steps_per_core_hour,
         ))
 
     # Sort results by core count
@@ -271,12 +282,12 @@ def main():
         rows=3,
         cols=3,
         specs=[
-            [{"type": "xy"}, {"type": "xy"}, None],
+            [{"type": "xy"}, {"type": "xy"}, {"type": "xy"}],
             [{"type": "xy"}, {"type": "xy"}, {"type": "xy"}],
             [{"type": "xy"}, {"type": "xy"}, {"type": "xy"}],
         ],
         subplot_titles=[
-            "CPU efficiency", "Memory usage",
+            "CPU efficiency", "Memory usage", "Electronic steps per core-hour",
             "DIIS time", "SOSCF time", "Geometry time",
             "DIIS speedup", "SOSCF speedup", "Geometry speedup",
         ],
@@ -285,7 +296,7 @@ def main():
     )
 
     # --------------------------------------------------------
-    # Row 1: CPU efficiency & memory
+    # Row 1: CPU efficiency, memory & electronic steps per core-hour
     # --------------------------------------------------------
     fig.add_trace(
         go.Scatter(x=cores, y=[r["cpu_eff"] for r in results],
@@ -297,6 +308,13 @@ def main():
         go.Scatter(x=cores, y=[r["rss_gb"] for r in results],
                    mode="lines+markers", name="Max RSS (GB)"),
         1, 2
+    )
+
+    fig.add_trace(
+        go.Scatter(x=cores, y=[r["scf_steps_per_core_hour"] for r in results],
+                   mode="lines+markers",
+                   name="Electronic (SCF) steps / core-hour"),
+        1, 3
     )
 
     # --------------------------------------------------------
@@ -364,6 +382,10 @@ def main():
                      row=1, col=1)
 
     fig.update_yaxes(title_text="Max RSS (GB)", row=1, col=2)
+    # rangemode makes sure this axis starts at zero, so the fall-off with core
+    # count is not exaggerated.
+    fig.update_yaxes(title_text="SCF steps / core-hour", rangemode="tozero",
+                     row=1, col=3)
     fig.update_yaxes(title_text="Time (s)", row=2, col=1)
     fig.update_yaxes(title_text="Time (s)", row=2, col=2)
     fig.update_yaxes(title_text="Time (s)", row=2, col=3)

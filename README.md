@@ -119,17 +119,34 @@ orca_benchmark_results_opt.html
 The report contains:
 
 - A **physically square**, browser‑responsive figure
-- Four subplots showing:
-  - CPU efficiency (0–100%)
-  - Mean DIIS iteration time
-  - Mean SOSCF iteration time
-  - Mean geometry optimisation iteration time
+- A grid of subplots against the number of cores:
+  - Row 1: CPU efficiency (0–100%), memory usage (max RSS, GB) and
+    electronic steps per core-hour (see below)
+  - Row 2: mean DIIS, SOSCF and geometry optimisation iteration times, each
+    with an ideal t₁ / cores line
+  - Row 3: the matching speedups, t₁ / t<sub>N</sub>, each with an ideal
+    y = x line
 - Axes starting at **(0,0)** on all plots
 - Full axis lines, ticks, labels, and trace legends
 - Synchronized hover comparisons across core counts
 
 The figure automatically resizes to fill as much of the browser window as
 possible while remaining perfectly square.
+
+### Electronic steps per core-hour
+
+```
+electronic steps per core-hour = 3600 / (mean SCF iteration time × cores)
+```
+
+An electronic step is one SCF iteration: every row of the DIIS and SOSCF tables
+in `orca.out`, timed by their `Time(sec)` column. This metric is how many of
+them each core-hour of the allocation buys. Every run does the same
+calculation, so the highest value is the core count that uses the allocation
+most efficiently, which is often smaller than the fastest one. Unlike speedup,
+it needs no 1-core run. It is the ORCA counterpart of the electronic steps per
+core-hour reported by
+[`vasp-core-benchmarking`](https://github.com/geoffreyweal/vasp-core-benchmarking).
 
 ### Optional CSV output
 
@@ -145,4 +162,6 @@ This will also generate:
 orca_benchmark_results_opt.csv
 ```
 
-containing one row per core count with efficiency and timing metrics.
+containing one row per core count with efficiency and timing metrics, including
+the mean SCF iteration time (`scf_time`) and the electronic steps per core-hour
+(`scf_steps_per_core_hour`).
