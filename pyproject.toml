@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orca-benchmarking"
-version = "0.5.0"
+version = "0.5.1"
 description = "SLURM and PBS job generator and report for ORCA CPU benchmarking"
 readme = "README.md"
 requires-python = ">=3.8"

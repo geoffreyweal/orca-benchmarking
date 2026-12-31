@@ -178,7 +178,10 @@ fastest one. For the whole job, the report shows jobs per core-hour in the same 
 repeated step and the parts that run once (start-up, set-up, integrals) side by side.
 Each is scored against its own best core count, so 50 means that a core-hour does half
 as much of it as it could. The whole job is what you pay for, and the other rows show
-which parts gain or lose it. The numbers behind the chart are in a table on the page.
+which parts gain or lose it. Two tables on the page give the numbers: how many times one
+core-hour can do each part, and the core-hours that each part takes. A part that runs once
+and takes at least 10% of a run, such as the coupled-cluster set-up, also gets its own plots
+of time, speedup and times per core-hour.
 
 ### Good to know
 

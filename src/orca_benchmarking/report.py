@@ -260,6 +260,35 @@ def group_stages(runs):
     return [(s, c) for s, c in colours if any(d[s] > 0 for d in data.values())], data
 
 
+def one_off_times(runs, share):
+    """
+    Return {part: {cores: seconds}} for the parts that a job does once, such as its set-up.
+
+    Only parts that take at least this share of the run time of any run are kept.
+    """
+    finished = {cores: run for cores, run in runs.items() if run.stages and run.run_time}
+    parts = {}
+    for stage in dict.fromkeys(stage for run in finished.values() for stage in run.stages):
+        times = {cores: run.stages.get(stage, 0.0) for cores, run in finished.items()}
+        if stage not in STEP_STAGES and stage != UNTIMED and max(t / finished[c].run_time for c, t in times.items()) >= share:
+            parts[stage] = {cores: t for cores, t in times.items() if t > 0}
+    return parts
+
+
+def add_one_off_parts(rows, runs, baseline):
+    """Give the large one-off parts the same columns as the steps, so that they get the same plots. Return {part: name}."""
+    parts = one_off_times(runs, 0.10)
+    for stage, times in parts.items():
+        for row in rows:
+            seconds = times.get(row["cores"])
+            if seconds:
+                row[f"{stage}_time"] = seconds
+                row[f"{stage}_steps_per_core_hour"] = 3600.0 / (seconds * row["cores"])
+                if baseline in times:
+                    row[f"{stage}_speedup"] = times[baseline] / seconds
+    return {stage: stage for stage in parts}
+
+
 def work_per_core_hour(rows, runs, steps):
     """
     Return [(part, {cores: how often a core-hour can do it})] for every part of the job.
@@ -272,18 +301,15 @@ def work_per_core_hour(rows, runs, steps):
         if key not in ("diis", "soscf"):        # already part of the SCF iterations
             parts.append((name, {r["cores"]: r.get(f"{key}_steps_per_core_hour") for r in rows}))
 
-    finished = {cores: run for cores, run in runs.items() if run.stages and run.run_time}
-    for stage in dict.fromkeys(stage for run in finished.values() for stage in run.stages):
-        times = {cores: run.stages.get(stage, 0.0) for cores, run in finished.items()}
-        if stage in STEP_STAGES or stage == UNTIMED or max(t / finished[c].run_time for c, t in times.items()) < 0.02:
-            continue
-        parts.append((stage, {cores: 3600.0 / (t * cores) if t > 0 else None for cores, t in times.items()}))
+    for stage, times in one_off_times(runs, 0.02).items():
+        parts.append((stage, {cores: 3600.0 / (t * cores) for cores, t in times.items()}))
     parts = [(name, {c: v for c, v in values.items() if v}) for name, values in parts]
     return [(name, values) for name, values in parts if values]
 
 
 def build_figure(rows, runs, steps, baseline):
-    """One row of plots for the whole job, its stages, CPU and memory use, and each step."""
+    """One row of plots for the whole job, its stages, CPU and memory use, each step, and each large one-off part."""
+    once = add_one_off_parts(rows, runs, baseline)
     whole_job = any(r["run_time_s"] for r in rows)
     usage = any(r["cpu_eff"] is not None for r in rows)
     stages, stage_data = group_stages(runs)
@@ -304,7 +330,8 @@ def build_figure(rows, runs, steps, baseline):
         layout.append("work")
     if usage:
         layout.append("usage")
-    layout += list(steps)
+    layout += list(steps) + list(once)
+    names = {**steps, **once}
 
     specs, titles = [], []
     for name in layout:
@@ -318,14 +345,14 @@ def build_figure(rows, runs, steps, baseline):
             specs.append([{}, {}] + [None] * (last - 2))
             titles += ["<b>CPU efficiency</b> (%)", "<b>Memory</b>, most used (GB)"]
         else:
-            title = "Whole job" if name == "job" else steps[name]
+            title = "Whole job" if name == "job" else names[name]
             specs.append([{}] * last)
             titles.append(f"<b>{title}</b>, " + ("run time (min)" if name == "job" else "time (s)"))
             if base:
                 column = "run_speedup" if name == "job" else f"{name}_speedup"
                 reached = any(r.get(column) for r in rows)
                 titles.append(f"<b>{title}</b>, speedup" + ("" if reached else f":<br>not reached by the {baseline}-core run"))
-            titles.append(f"<b>{title}</b>, " + ("jobs" if name == "job" else "steps") + " per core-hour")
+            titles.append(f"<b>{title}</b>, " + ("jobs" if name == "job" else "times" if name in once else "steps") + " per core-hour")
 
     height = 330 * len(layout) + 60
     fig = make_subplots(rows=len(layout), cols=last, specs=specs, subplot_titles=titles,
@@ -379,12 +406,12 @@ def build_figure(rows, runs, steps, baseline):
             step = name if name != "job" else "run"
             time, scale, unit = (f"{name}_time", 1.0, " s") if name != "job" else ("run_time_s", 1 / 60.0, " min")
             start = base.get(time) if base else None
-            line(i, 1, time, scale, unit, count=f"{name}_count" if name != "job" else None,
+            line(i, 1, time, scale, unit, count=f"{name}_count" if name in steps else None,
                  ideal=(lambda c, t=start, k=scale: t * k * baseline / c) if start else None)
             if name == "job":
                 line(i, last, "jobs_per_core_hour", unit=" jobs per core-hour")
             else:
-                line(i, last, f"{name}_steps_per_core_hour", unit=" steps per core-hour")
+                line(i, last, f"{name}_steps_per_core_hour", unit=" times per core-hour" if name in once else " steps per core-hour")
             speedups = [r[f"{step}_speedup"] for r in rows if r.get(f"{step}_speedup")]
             if speedups:
                 line(i, 2, f"{step}_speedup", unit=" times faster", ideal=lambda c: c / baseline)
@@ -451,6 +478,14 @@ PAGE = """<!DOCTYPE html>
 <thead><tr>{work_head}</tr></thead>
 <tbody>
 {work_body}
+</tbody>
+</table></div>
+<h2>Core-hours for each part</h2>
+<p>The same numbers the other way up: the core-hours to do each part once. Lower is better.</p>
+<div class="scroll"><table>
+<thead><tr>{work_head}</tr></thead>
+<tbody>
+{cost_body}
 </tbody>
 </table></div>
 <h2>How to read this</h2>
@@ -541,6 +576,8 @@ def write_html(path, name, rows, runs, reference, baseline):
         work_head="<th>Cores</th>" + "".join(f"<th>{part}</th>" for part, _ in parts),
         work_body="\n".join(f"<tr><td>{r['cores']}</td>" + "".join(f"<td>{number(values.get(r['cores']))}</td>" for _, values in parts) + "</tr>"
                             for r in rows),
+        cost_body="\n".join(f"<tr><td>{r['cores']}</td>" + "".join(f"<td>{number(1 / values[r['cores']] if r['cores'] in values else None)}</td>" for _, values in parts) + "</tr>"
+                            for r in rows),
         notes="\n".join(f"<li>{note}</li>" for note in notes),
     ), encoding="utf-8")
 
@@ -548,14 +585,17 @@ def write_html(path, name, rows, runs, reference, baseline):
 def write_csv(path, rows, runs):
     stages = list(dict.fromkeys(stage for run in runs.values() for stage in run.stages))
     for row in rows:
-        row.update({f"stage_s: {stage}": runs[row["cores"]].stages.get(stage) for stage in stages})
+        for stage in stages:
+            seconds = runs[row["cores"]].stages.get(stage)
+            row[f"stage_s: {stage}"] = seconds
+            row[f"stage_core_hours: {stage}"] = seconds * row["cores"] / 3600.0 if seconds is not None else None
     columns = list(rows[0])[:10] + ["run_speedup"]
     for key in STEPS:
         if any(f"{key}_time" in row for row in rows):
             columns += [f"{key}_{c}" for c in ("count", "time", "std", "speedup", "steps_per_core_hour")]
-    columns += [f"stage_s: {stage}" for stage in stages]
+    columns += [f"stage_s: {stage}" for stage in stages] + [f"stage_core_hours: {stage}" for stage in stages]
     with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=columns)
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
