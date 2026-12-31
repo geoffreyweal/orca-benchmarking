@@ -202,6 +202,7 @@ def make_row(cores, run, usage):
         "run_time_s": run.run_time,
         "core_hours": run.run_time * cores / 3600.0 if run.run_time else None,
         "jobs_per_core_hour": 3600.0 / (run.run_time * cores) if run.run_time else None,
+        "time_cost_score": None,
         "timed_pct": run.coverage,
         "cpu_eff": None,
         "rss_gb": None,
@@ -219,6 +220,14 @@ def make_row(cores, run, usage):
         # highest value is the core count that gets the most out of each core-hour.
         row[f"{key}_steps_per_core_hour"] = 3600.0 / (mean * cores) if mean > 0 else None
     return row
+
+
+def add_scores(rows):
+    """Add the time x cost score of the whole job."""
+    time_cost = {r["cores"]: r["run_time_s"] * r["core_hours"] for r in rows if r["run_time_s"]}
+    for row in rows:
+        if row["cores"] in time_cost:
+            row["time_cost_score"] = 100.0 * min(time_cost.values()) / time_cost[row["cores"]]
 
 
 def add_speedups(rows, baseline):
@@ -307,6 +316,21 @@ def work_per_core_hour(rows, runs, steps):
     return [(name, values) for name, values in parts if values]
 
 
+def time_cost_scores(parts):
+    """
+    Return [(part, {cores: score})]. The score is 100 for the core count with the lowest time x cost.
+
+    Cost is time x cores, so this compares time^2 x cores. The price of a core-hour cancels out.
+    """
+    scores = []
+    for name, values in parts:
+        # values are how often a core-hour can do the part, so time = 3600 / (value x cores)
+        time_cost = {cores: (3600.0 / (value * cores)) ** 2 * cores for cores, value in values.items()}
+        best = min(time_cost.values())
+        scores.append((name, {cores: 100.0 * best / tc for cores, tc in time_cost.items()}))
+    return scores
+
+
 def build_figure(rows, runs, steps, baseline):
     """One row of plots for the whole job, its stages, CPU and memory use, each step, and each large one-off part."""
     once = add_one_off_parts(rows, runs, baseline)
@@ -327,7 +351,7 @@ def build_figure(rows, runs, steps, baseline):
         layout.append("stages")
     parts = work_per_core_hour(rows, runs, steps)
     if len(rows) > 1:
-        layout.append("work")
+        layout += ["score", "work"]
     if usage:
         layout.append("usage")
     layout += list(steps) + list(once)
@@ -338,9 +362,10 @@ def build_figure(rows, runs, steps, baseline):
         if name == "stages":
             specs.append([{"colspan": last}] + [None] * (last - 1))
             titles.append("<b>Where the time went</b> (% of the run time)")
-        elif name == "work":
+        elif name in ("score", "work"):
             specs.append([{"colspan": last}] + [None] * (last - 1))
-            titles.append("<b>Computing done per core-hour</b>, every part (% of the most that part reached)")
+            titles.append("<b>Score for time &times; cost</b>, every part (100 is the best core count)" if name == "score"
+                          else "<b>Computing done per core-hour</b>, every part (% of the most that part reached)")
         elif name == "usage":
             specs.append([{}, {}] + [None] * (last - 2))
             titles += ["<b>CPU efficiency</b> (%)", "<b>Memory</b>, most used (GB)"]
@@ -385,16 +410,18 @@ def build_figure(rows, runs, steps, baseline):
             fig.update_yaxes(range=[0, 100], row=i, col=1)
             fig.update_xaxes(type="category", title_text="Number of cores", row=i, col=1)
             continue
-        if name == "work":
+        if name in ("score", "work"):
             xs = [r["cores"] for r in rows]
-            best = [max(values.values()) for _, values in parts]
+            shown = time_cost_scores(parts) if name == "score" else parts
+            best = [max(values.values()) for _, values in shown]
             fig.add_trace(go.Heatmap(
                 x=[str(c) for c in xs], y=[part for part, _ in parts],
-                z=[[100.0 * values[c] / top if c in values else None for c in xs] for (_, values), top in zip(parts, best)],
+                z=[[100.0 * values[c] / top if c in values else None for c in xs] for (_, values), top in zip(shown, best)],
                 customdata=[[values.get(c) for c in xs] for _, values in parts],
                 zmin=0, zmax=100, colorscale=SCALE, showscale=False, xgap=2, ygap=2,
                 texttemplate="%{z:.0f}" if len(xs) <= 24 else None,
-                hovertemplate="%{y}, %{x} cores: %{z:.0f}% of the best<br>%{customdata:.3~g} per core-hour<extra></extra>"), i, 1)
+                hovertemplate="%{y}, %{x} cores: " + ("score %{z:.0f}" if name == "score" else "%{z:.0f}% of the best")
+                              + "<br>%{customdata:.3~g} per core-hour<extra></extra>"), i, 1)
             fig.update_xaxes(type="category", title_text="Number of cores", row=i, col=1)
             fig.update_yaxes(autorange="reversed", automargin=True, showgrid=False, row=i, col=1)
             continue
@@ -472,6 +499,15 @@ PAGE = """<!DOCTYPE html>
 {body}
 </tbody>
 </table></div>
+<h2>Score for time &times; cost</h2>
+<p>Score = 100 &times; min(T&sup2; &times; n) / (T&sup2; &times; n), where T is the time and n is the number of cores. The core count with the lowest time &times; cost gets 100.
+Treat scores that are within about 10 of each other as equal.</p>
+<div class="scroll"><table>
+<thead><tr>{work_head}</tr></thead>
+<tbody>
+{score_body}
+</tbody>
+</table></div>
 <h2>Computing done per core-hour</h2>
 <p>How many times one core-hour can do each part. Higher is better, and only the numbers in the same column can be compared.</p>
 <div class="scroll"><table>
@@ -501,9 +537,16 @@ def plural(n, word):
     return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
-def summarise(rows, steps):
+def summarise(rows, steps, scores):
     """The core counts that a reader is looking for."""
     lines = []
+    whole = dict(scores).get("Whole job", {})
+    if len(whole) > 1:
+        best = max(whole, key=whole.get)
+        close = [str(cores) for cores in sorted(whole) if whole[cores] >= 90 and cores != best]
+        run = next(r for r in rows if r["cores"] == best)
+        lines.append(f"<b>Best time &times; cost: {plural(best, 'core')}</b>, {run['run_time_s'] / 60:.1f} min and {run['core_hours']:.3g} core-hours"
+                     + (f". Within 10% of it: {', '.join(close)}" if close else ""))
     done = [r for r in rows if r["run_time_s"]]
     if len(done) > 1:
         fast, cheap = min(done, key=lambda r: r["run_time_s"]), min(done, key=lambda r: r["core_hours"])
@@ -534,6 +577,7 @@ def write_html(path, name, rows, runs, reference, baseline):
     columns += [(f"{name} (s)", f"{key}_time", "number") for key, name in steps.items() if key not in ("diis", "soscf")]
 
     parts = work_per_core_hour(rows, runs, steps)
+    scores = time_cost_scores(parts)
     number = lambda v: "&ndash;" if v is None else f"{v:,.0f}" if v >= 1000 else f"{v:.3g}"
 
     def cell(row, column, fmt):
@@ -549,7 +593,9 @@ def write_html(path, name, rows, runs, reference, baseline):
         "<b>SCF iterations</b> are the DIIS and SOSCF iterations together.",
         "<b>Steps per core-hour</b> is the computing done for each core-hour: 3600 / (mean time of the step in seconds &times; cores). "
         "The highest value uses the allocation best. <b>Jobs per core-hour</b> is the same for the whole job.",
-        "<b>The chart of every part</b> scores each part against its own best core count (100). "
+        "<b>The score</b> counts time and cost equally. Cost is run time &times; the cores that ORCA used, so a job that is charged for more, "
+        "such as a whole node, scores lower than this. Choose the core count from the whole job.",
+        "<b>The chart of computing done per core-hour</b> compares each part against its own best core count (100). "
         "The whole job is what you pay for. The other rows show which parts gain or lose it.",
         f"<b>Speedup</b> is against the {baseline}-core run." if any(r["cores"] == baseline for r in rows)
         else f"There is no speedup, because there is no {baseline}-core run to measure it against.",
@@ -570,12 +616,14 @@ def write_html(path, name, rows, runs, reference, baseline):
     path.write_text(PAGE.format(
         font=FONT, name=html.escape(name), calculation=html.escape(reference.calculation), figure=figure,
         subtitle=f"Test: {html.escape(name)}. ORCA {html.escape(reference.version or '(unknown version)')}, {plural(len(rows), 'core count')}, {finished} finished",
-        summary="\n".join(f"<li>{line}</li>" for line in summarise(rows, steps)),
+        summary="\n".join(f"<li>{line}</li>" for line in summarise(rows, steps, scores)),
         head="".join(f"<th>{title}</th>" for title, _, _ in columns),
         body="\n".join("<tr>" + "".join(f"<td>{cell(r, c, f)}</td>" for _, c, f in columns) + "</tr>" for r in rows),
         work_head="<th>Cores</th>" + "".join(f"<th>{part}</th>" for part, _ in parts),
         work_body="\n".join(f"<tr><td>{r['cores']}</td>" + "".join(f"<td>{number(values.get(r['cores']))}</td>" for _, values in parts) + "</tr>"
                             for r in rows),
+        score_body="\n".join(f"<tr><td>{r['cores']}</td>" + "".join(f"<td>{values[r['cores']]:.0f}</td>" if r["cores"] in values else "<td>&ndash;</td>" for _, values in scores) + "</tr>"
+                             for r in rows),
         cost_body="\n".join(f"<tr><td>{r['cores']}</td>" + "".join(f"<td>{number(1 / values[r['cores']] if r['cores'] in values else None)}</td>" for _, values in parts) + "</tr>"
                             for r in rows),
         notes="\n".join(f"<li>{note}</li>" for note in notes),
@@ -589,7 +637,7 @@ def write_csv(path, rows, runs):
             seconds = runs[row["cores"]].stages.get(stage)
             row[f"stage_s: {stage}"] = seconds
             row[f"stage_core_hours: {stage}"] = seconds * row["cores"] / 3600.0 if seconds is not None else None
-    columns = list(rows[0])[:10] + ["run_speedup"]
+    columns = list(rows[0])[:11] + ["run_speedup"]
     for key in STEPS:
         if any(f"{key}_time" in row for row in rows):
             columns += [f"{key}_{c}" for c in ("count", "time", "std", "speedup", "steps_per_core_hour")]
@@ -628,6 +676,7 @@ def report_test(root, out, baseline, no_usage):
 
     usage = {} if no_usage else collect_usage(root, runs)
     rows = [make_row(cores, run, usage.get(cores)) for cores, run in runs.items()]
+    add_scores(rows)
     if not add_speedups(rows, baseline):
         print(f"⚠️  No {baseline}-core run, so there are no speedups. Choose another with --baseline")
 
@@ -638,6 +687,9 @@ def report_test(root, out, baseline, no_usage):
     if skipped:
         (out / "skipped.txt").write_text("\n".join(skipped) + "\n")
 
+    best = next((r for r in rows if r["time_cost_score"] == 100.0), None)
+    if best and len(rows) > 1:
+        print(f"⚖️  Best time x cost: {plural(best['cores'], 'core')}")
     timed = [run.coverage for run in runs.values() if run.coverage is not None]
     if timed:
         low, high = f"{min(timed):.0f}", f"{max(timed):.0f}"

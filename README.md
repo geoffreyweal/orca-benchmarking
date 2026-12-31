@@ -174,6 +174,17 @@ This is the amount of computing done for each core-hour. The highest value is th
 count that gets the most out of your allocation, which is often smaller than the
 fastest one. For the whole job, the report shows jobs per core-hour in the same way.
 
+**Choosing a core count.** The report gives every core count a score that counts time and
+cost equally:
+
+    Score(N) = 100 x min(T^2 x n) / (T(N)^2 x n(N))
+
+T is the run time and n is the number of cores. Cost is T x n x price, and the price cancels
+out. The core count with the lowest time x cost gets 100, and scores that are within about 10
+of each other are as good as equal. Use the score of the whole job. The other parts have
+scores too, for runs that did not finish. The report counts the cores that ORCA used, so if
+your job is charged for a whole node, put that number of cores in the equation instead.
+
 **Computing done per core-hour, for every part.** One chart puts the whole job, each
 repeated step and the parts that run once (start-up, set-up, integrals) side by side.
 Each is scored against its own best core count, so 50 means that a core-hour does half
