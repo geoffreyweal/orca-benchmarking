@@ -124,9 +124,30 @@ timings that belong to it. It writes to `report/`:
 - `results.csv`: every number behind them, one row per core count
 - `skipped.txt`: outputs that had no timings, if there were any
 
+### Several tests
+
+Every test gets its own report, so different calculations are never mixed. Give each
+test a folder of its own, and run `orca-benchmark` inside it:
+
+```
+.
+├── dft_opt/orca_benchmarking/
+├── tddft_opt/orca_benchmarking/
+└── ccsdt/orca_benchmarking/
+```
+
+Then run `orca-benchmark-report` in the folder above them. It finds every test and
+writes a separate `report/` beside each one: `dft_opt/report/`, `tddft_opt/report/` and
+`ccsdt/report/`. To report only some of them, or to collect the reports in one place:
+
+```bash
+orca-benchmark-report --root dft_opt ccsdt
+orca-benchmark-report --out all_reports      # all_reports/dft_opt/, all_reports/ccsdt/, ...
+```
+
 ### What is timed
 
-**Whole job:** run time, speedup and core-hours, CPU efficiency and memory from SLURM
+**Whole job:** run time, speedup and jobs per core-hour, CPU efficiency and memory from SLURM
 or PBS, and which part of ORCA the time went to. ORCA's table of timings at the end of the output gives the total for each
 part. The report also shows how much of the run time that table leaves out.
 
@@ -149,13 +170,20 @@ mean time, the speedup and the steps per core-hour.
 steps per core-hour = 3600 / (mean time of the step × cores)
 ```
 
-The highest value is the core count that gets the most out of each core-hour,
-which is often smaller than the fastest one.
+This is the amount of computing done for each core-hour. The highest value is the core
+count that gets the most out of your allocation, which is often smaller than the
+fastest one. For the whole job, the report shows jobs per core-hour in the same way.
+
+**Computing done per core-hour, for every part.** One chart puts the whole job, each
+repeated step and the parts that run once (start-up, set-up, integrals) side by side.
+Each is scored against its own best core count, so 50 means that a core-hour does half
+as much of it as it could. The whole job is what you pay for, and the other rows show
+which parts gain or lose it. The numbers behind the chart are in a table on the page.
 
 ### Good to know
 
-- **One type of calculation per folder.** The report stops if the runs in
-  `orca_benchmarking/` are different types, because their times can't be compared.
+- **One type of calculation per test.** If the runs in one `orca_benchmarking/` are
+  different types, that test is not reported, because their times can't be compared.
 - **Runs that did not finish are still used.** They have no whole-job time, but the
   steps they completed are reported, and their points are hollow. This makes it
   possible to benchmark a long calculation without finishing it.
@@ -172,8 +200,8 @@ which is often smaller than the fastest one.
 
 | Option | Meaning |
 |---|---|
-| `--root FOLDER` | Folder that holds the `<N>cores` folders (default `orca_benchmarking`) |
-| `--out FOLDER` | Folder to write the report to (default `report`) |
+| `--root FOLDER ...` | Tests to report (default `./orca_benchmarking`, or every `orca_benchmarking` up to two folders down) |
+| `--out FOLDER` | Folder to write to (default `report`, beside each `orca_benchmarking`). Several tests each get their own folder in it |
 | `--baseline CORES` | Measure speedup against this core count (default 1). Use it when a 1-core run would take too long |
 | `--no-usage` | Leave out CPU efficiency and memory, for example on a computer without SLURM or PBS (`--no-sacct` also works) |
 

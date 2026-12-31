@@ -65,7 +65,7 @@ cd "$(dirname "$0")" || exit 1
 command -v qsub > /dev/null || PATH=$PATH:/opt/pbs/bin
 
 for cores in ${{@:-{cores}}}; do
-    (cd "${{cores}}cores" && echo "$cores cores: $(qsub submit.pbs)")
+    (cd "${{cores}}cores" && echo "$cores core(s): $(qsub submit.pbs)")
 done
 """
 
