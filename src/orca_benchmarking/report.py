@@ -1,0 +1,483 @@
+# ============================================================
+# ORCA benchmarking report, for any type of ORCA calculation
+#
+# This script:
+#   * Works out which calculation the benchmark ran (DFT, TD-DFT,
+#     MP2, CCSD(T), STEOM, ...) from the ORCA output files
+#   * Shows the timings that belong to that calculation:
+#       - whole job: run time, speedup, core-hours
+#       - where the time went, stage by stage
+#       - each repeated step: time, speedup, steps per core-hour
+#   * Adds CPU efficiency and memory from SLURM (sacct)
+#   * Writes one interactive HTML page and a CSV file
+#
+# orca-benchmark-report-opt (report_opt.py) is the older report. It
+# covers the SCF and geometry steps only.
+# ============================================================
+
+import argparse
+import csv
+import html
+import re
+import statistics
+import sys
+from pathlib import Path
+
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from tqdm import tqdm
+
+from .report_opt import SLURM_FILE_REGEX, parse_sacct_data, run_sacct
+from .timings import STEPS, UNTIMED, parse_orca_output
+
+RUN_DIR_REGEX = re.compile(r"^(\d+)cores$")
+
+# ------------------------------------------------------------
+# Colours: one per role, the same in every plot
+# ------------------------------------------------------------
+BLUE, GREY = "#257de0", "#c2c2c2"
+STAGE_COLOURS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"]
+OTHER_COLOUR = "#666666"
+OTHER = "Other timed parts"
+FONT = "Helvetica Neue, Helvetica, Arial, sans-serif"
+
+
+# ------------------------------------------------------------
+# Collect the runs
+# ------------------------------------------------------------
+def find_runs(root):
+    """Return {cores: path of orca.out} for every <N>cores folder in root."""
+    runs = {}
+    for folder in root.iterdir():
+        m = RUN_DIR_REGEX.match(folder.name)
+        if m and (folder / "orca.out").is_file():
+            runs[int(m.group(1))] = folder / "orca.out"
+    return dict(sorted(runs.items()))
+
+
+def find_job_ids(root):
+    """Return {cores: SLURM job id}, using the newest slurm-<jobid>_<cores>.out."""
+    jobs = {}
+    for path in root.iterdir():
+        m = SLURM_FILE_REGEX.fullmatch(path.name)
+        if m:
+            cores, jobid = int(m.group(2)), int(m.group(1))
+            jobs[cores] = max(jobid, jobs.get(cores, 0))
+    return jobs
+
+
+def same_calculation(run, reference):
+    """
+    True if two runs did the same calculation.
+
+    A run that did not finish may not have reached every part of it, so it only
+    has to show nothing that the reference run lacks.
+    """
+    if run.calculation == reference.calculation:
+        return True
+    return (not run.finished
+            and run.flags <= reference.flags
+            and run.treatment in ("", reference.treatment)
+            and set(run.eom) <= set(reference.eom))
+
+
+def check_same_calculation(runs):
+    """Return the calculation of a benchmark, or stop if it holds more than one."""
+    reference = max(runs.values(), key=lambda r: (r.finished, len(r.flags), len(r.eom)))
+    if all(same_calculation(run, reference) for run in runs.values()):
+        return reference
+
+    kinds = {}
+    for cores, run in runs.items():
+        kinds.setdefault(run.calculation, []).append(str(cores))
+    lines = "\n".join(f"     {kind}: {', '.join(cores)} cores" for kind, cores in kinds.items())
+    sys.exit("❌ These runs are not all the same calculation, so their times can't be compared:\n"
+             f"{lines}\n   Put each calculation in its own folder and report them separately.")
+
+
+def step_names(rows, reference):
+    """The steps that this benchmark has, with their names: {step: name}."""
+    # A step that takes less than 0.01 s is too short for ORCA's own timings
+    names = {key: name for key, name in STEPS.items() if any((r.get(f"{key}_time") or 0) >= 0.01 for r in rows)}
+    if reference.treatment and "tddft" in names:
+        names["tddft"] = "CIS iteration"
+    return names
+
+
+def make_row(cores, run, slurm):
+    """Put the timings of one run into a flat dictionary (one row of the CSV)."""
+    row = {
+        "cores": cores,
+        "calculation": run.calculation,
+        "orca_version": run.version,
+        "finished": run.finished,
+        "run_time_s": run.run_time,
+        "core_hours": run.run_time * cores / 3600.0 if run.run_time else None,
+        "timed_pct": run.coverage,
+        "cpu_eff": None,
+        "rss_gb": None,
+    }
+    if slurm:
+        elapsed, cpu, row["rss_gb"] = slurm
+        row["cpu_eff"] = cpu / (elapsed * cores) * 100.0 if elapsed else None
+
+    for key, times in run.steps.items():
+        mean = statistics.mean(times)
+        row[f"{key}_count"] = len(times)
+        row[f"{key}_time"] = mean
+        row[f"{key}_std"] = statistics.pstdev(times)
+        # Work per unit of allocation. Every run does the same calculation, so the
+        # highest value is the core count that gets the most out of each core-hour.
+        row[f"{key}_steps_per_core_hour"] = 3600.0 / (mean * cores) if mean > 0 else None
+    return row
+
+
+def add_speedups(rows, baseline):
+    """Add t(baseline) / t(N) for the whole job and for every step."""
+    base = next((r for r in rows if r["cores"] == baseline), None)
+    for row in rows:
+        for name in ["run"] + list(STEPS):
+            column = "run_time_s" if name == "run" else f"{name}_time"
+            if base and base.get(column) and row.get(column):
+                row[f"{name}_speedup"] = base[column] / row[column]
+    return base is not None
+
+
+# ------------------------------------------------------------
+# Figure
+# ------------------------------------------------------------
+def group_stages(runs):
+    """
+    Return ([(stage, colour)], {cores: {stage: seconds}}), largest stages kept.
+
+    Up to seven stages get a colour of their own, if they take 2% of any run. The
+    rest are added together, so that every colour in the plot can be told apart.
+    """
+    finished = {cores: run for cores, run in runs.items() if run.stages and run.run_time}
+    share = {}
+    for run in finished.values():
+        for stage, seconds in run.stages.items():
+            share[stage] = max(share.get(stage, 0.0), seconds / run.run_time)
+    order = [s for s in share if s != UNTIMED]
+    kept = {s for s in sorted(order, key=share.get, reverse=True)[:len(STAGE_COLOURS)] if share[s] >= 0.02}
+    names = [s for s in order if s in kept]
+
+    data = {}
+    for cores, run in finished.items():
+        data[cores] = {s: run.stages.get(s, 0.0) for s in names}
+        data[cores][OTHER] = sum(v for s, v in run.stages.items() if s not in kept and s != UNTIMED)
+        data[cores][UNTIMED] = run.stages.get(UNTIMED, 0.0)
+    colours = list(zip(names, STAGE_COLOURS)) + [(OTHER, OTHER_COLOUR), (UNTIMED, GREY)]
+    return [(s, c) for s, c in colours if any(d[s] > 0 for d in data.values())], data
+
+
+def build_figure(rows, runs, steps, baseline):
+    """One row of plots for the whole job, its stages, SLURM usage, and each step."""
+    whole_job = any(r["run_time_s"] for r in rows)
+    slurm = any(r["cpu_eff"] is not None for r in rows)
+    stages, stage_data = group_stages(runs)
+
+    base = next((r for r in rows if r["cores"] == baseline), None)
+    # Three columns: time, speedup, and use of the allocation. Without a run to
+    # measure the speedup against, there are only two.
+    last = 3 if base else 2
+
+    # What each row of the figure shows
+    layout = []
+    if whole_job:
+        layout.append("job")
+    if stage_data:
+        layout.append("stages")
+    if slurm:
+        layout.append("slurm")
+    layout += list(steps)
+
+    specs, titles = [], []
+    for name in layout:
+        if name == "stages":
+            specs.append([{"colspan": last}] + [None] * (last - 1))
+            titles.append("<b>Where the time went</b> (% of the run time)")
+        elif name == "slurm":
+            specs.append([{}, {}] + [None] * (last - 2))
+            titles += ["<b>CPU efficiency</b> (%)", "<b>Memory</b>, max RSS (GB)"]
+        else:
+            title = "Whole job" if name == "job" else steps[name]
+            specs.append([{}] * last)
+            titles.append(f"<b>{title}</b>, " + ("run time (min)" if name == "job" else "time (s)"))
+            if base:
+                column = "run_speedup" if name == "job" else f"{name}_speedup"
+                reached = any(r.get(column) for r in rows)
+                titles.append(f"<b>{title}</b>, speedup" + ("" if reached else f":<br>not reached by the {baseline}-core run"))
+            titles.append(f"<b>{title}</b>, " + ("core-hours" if name == "job" else "steps per core-hour"))
+
+    height = 330 * len(layout) + 60
+    fig = make_subplots(rows=len(layout), cols=last, specs=specs, subplot_titles=titles,
+                        vertical_spacing=min(0.09, 85 / height), horizontal_spacing=0.06)
+    max_cores = max(r["cores"] for r in rows)
+
+    def line(row, col, column, scale=1.0, unit="", ideal=None, count=None):
+        points = [r for r in rows if r.get(column) is not None]
+        if ideal:
+            xs = sorted({r["cores"] for r in rows})
+            fig.add_trace(go.Scatter(x=xs, y=[ideal(c) for c in xs], mode="lines", hoverinfo="skip", showlegend=False,
+                                     line=dict(dash="dot", color="#8a8a8a", width=1.5)), row, col)
+        note = lambda r: (f"<br>mean of {r[count]}" if count else "") + ("" if r["finished"] else "<br>run did not finish")
+        fig.add_trace(go.Scatter(
+            x=[r["cores"] for r in points], y=[r[column] * scale for r in points],
+            mode="lines+markers", line=dict(color=BLUE, width=2), showlegend=False,
+            marker=dict(size=8, color=[BLUE if r["finished"] else "white" for r in points], line=dict(width=2, color=BLUE)),
+            text=[note(r) for r in points],
+            hovertemplate="%{x} cores: %{y:.4~g}" + unit + "%{text}<extra></extra>"), row, col)
+
+    for i, name in enumerate(layout, start=1):
+        if name == "stages":
+            xs = [str(c) for c in stage_data]
+            for stage, colour in stages:
+                fig.add_trace(go.Bar(
+                    x=xs, y=[100.0 * d[stage] / sum(d.values()) for d in stage_data.values()], name=stage, showlegend=True,
+                    marker=dict(color=colour, line=dict(color="white", width=1)),
+                    customdata=[d[stage] / 60.0 for d in stage_data.values()],
+                    hovertemplate="%{x} cores, " + stage + ": %{y:.1f}% (%{customdata:.3~g} min)<extra></extra>"), i, 1)
+            fig.update_yaxes(range=[0, 100], row=i, col=1)
+            fig.update_xaxes(type="category", title_text="Number of cores", row=i, col=1)
+            continue
+        if name == "slurm":
+            line(i, 1, "cpu_eff", unit=" %")
+            line(i, 2, "rss_gb", unit=" GB")
+            fig.update_yaxes(range=[0, 105], row=i, col=1)
+        else:
+            step = name if name != "job" else "run"
+            time, scale, unit = (f"{name}_time", 1.0, " s") if name != "job" else ("run_time_s", 1 / 60.0, " min")
+            start = base.get(time) if base else None
+            line(i, 1, time, scale, unit, count=f"{name}_count" if name != "job" else None,
+                 ideal=(lambda c, t=start, k=scale: t * k * baseline / c) if start else None)
+            if name == "job":
+                line(i, last, "core_hours", unit=" core-hours")
+            else:
+                line(i, last, f"{name}_steps_per_core_hour", unit=" steps per core-hour")
+            speedups = [r[f"{step}_speedup"] for r in rows if r.get(f"{step}_speedup")]
+            if speedups:
+                line(i, 2, f"{step}_speedup", unit=" times faster", ideal=lambda c: c / baseline)
+                # The ideal line leaves the plot, so that the measured speedups fill it
+                fig.update_yaxes(range=[0, 1.25 * max(speedups)], row=i, col=2)
+        for col in range(1, 3 if name == "slurm" else last + 1):
+            fig.update_xaxes(title_text="Number of cores", range=[0, max_cores * 1.05], row=i, col=col)
+
+    fig.update_xaxes(showgrid=False, linecolor=GREY, ticks="outside", tickcolor=GREY)
+    fig.update_yaxes(rangemode="tozero", gridcolor="#e7e7e7", zeroline=False)
+    for note in fig.layout.annotations[:len(titles)]:
+        note.update(font=dict(size=14, color="#191919"))
+    top = fig.layout[fig.get_subplot(layout.index("stages") + 1, 1).yaxis.plotly_name].domain[1] if stage_data else 1
+    fig.update_layout(
+        template="none", barmode="stack", bargap=0.25, showlegend=bool(stage_data), height=height,
+        margin=dict(l=60, r=30, t=50, b=60), font=dict(family=FONT, size=12, color="#666666"),
+        hoverlabel=dict(bgcolor="white", font=dict(color="#191919", family=FONT)),
+        # The key belongs to the stages, so it sits beside them
+        legend=dict(x=1.01, xanchor="left", y=top, yanchor="top", traceorder="reversed"),
+    )
+    return fig
+
+
+# ------------------------------------------------------------
+# HTML page
+# ------------------------------------------------------------
+PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORCA benchmark: {calculation}</title>
+<style>
+  body {{ margin: 0 auto; padding: 24px; max-width: 1400px; background: #fff; color: #191919;
+         font: 15px/1.5 {font}; }}
+  h1 {{ font-size: 24px; margin: 0 0 4px; }}
+  h2 {{ font-size: 18px; margin: 32px 0 8px; }}
+  p, li {{ max-width: 80ch; }}
+  .sub {{ color: #666; margin: 0 0 16px; }}
+  .scroll {{ overflow-x: auto; }}
+  table {{ border-collapse: collapse; font-variant-numeric: tabular-nums; }}
+  th, td {{ padding: 5px 12px; text-align: right; border-bottom: 1px solid #e7e7e7; white-space: nowrap; }}
+  th {{ color: #666; font-weight: 600; }}
+</style>
+</head>
+<body>
+<h1>ORCA benchmark: {calculation}</h1>
+<p class="sub">{subtitle}</p>
+<ul>
+{summary}
+</ul>
+<div class="scroll">{figure}</div>
+<h2>Results</h2>
+<div class="scroll"><table>
+<thead><tr>{head}</tr></thead>
+<tbody>
+{body}
+</tbody>
+</table></div>
+<h2>How to read this</h2>
+<ul>
+{notes}
+</ul>
+</body>
+</html>
+"""
+
+
+def plural(n, word):
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def summarise(rows, steps):
+    """The core counts that a reader is looking for."""
+    lines = []
+    done = [r for r in rows if r["run_time_s"]]
+    if len(done) > 1:
+        fast, cheap = min(done, key=lambda r: r["run_time_s"]), min(done, key=lambda r: r["core_hours"])
+        for name, r in (("Fastest run", fast), ("Fewest core-hours", cheap)):
+            lines.append(f"<b>{name}: {plural(r['cores'], 'core')}</b>, {r['run_time_s'] / 60:.1f} min and {r['core_hours']:.3g} core-hours")
+    for key in steps:
+        if key in ("diis", "soscf"):
+            continue                            # already part of the SCF iterations
+        timed = [r for r in rows if r.get(f"{key}_time")]
+        if len(timed) > 1:
+            best = max(timed, key=lambda r: r[f"{key}_steps_per_core_hour"])
+            quick = min(timed, key=lambda r: r[f"{key}_time"])
+            lines.append(f"{steps[key]}: fastest on {plural(quick['cores'], 'core')} ({quick[f'{key}_time']:.3g} s), "
+                         f"most per core-hour on {best['cores']}")
+    return lines
+
+
+def write_html(path, rows, runs, reference, baseline):
+    steps = step_names(rows, reference)
+    fig = build_figure(rows, runs, steps, baseline)
+    figure = fig.to_html(full_html=False, include_plotlyjs=True, config={"responsive": True, "displaylogo": False})
+
+    columns = [("Cores", "cores", "{}")]
+    if any(r["run_time_s"] for r in rows):
+        columns += [("Run time (min)", "run_time_s", None), ("Core-hours", "core_hours", "{:.3g}"), ("Timed (%)", "timed_pct", "{:.0f}")]
+    if any(r["cpu_eff"] is not None for r in rows):
+        columns += [("CPU efficiency (%)", "cpu_eff", "{:.0f}"), ("Memory (GB)", "rss_gb", "{:.1f}")]
+    columns += [(f"{name} (s)", f"{key}_time", "number") for key, name in steps.items() if key not in ("diis", "soscf")]
+
+    def cell(row, column, fmt):
+        value = row.get(column)
+        if value is None:
+            return "did not finish" if column == "run_time_s" else "&ndash;"
+        if fmt == "number":
+            return f"{value:,.0f}" if value >= 1000 else f"{value:.3g}"
+        return f"{value / 60:.1f}" if fmt is None else fmt.format(value)
+
+    notes = [
+        "Dotted lines show ideal scaling, where twice the cores take half the time.",
+        "<b>SCF iterations</b> are the DIIS and SOSCF iterations together.",
+        "<b>Steps per core-hour</b> = 3600 / (mean time of the step &times; cores). The highest value uses the allocation best.",
+        f"<b>Speedup</b> is against the {baseline}-core run." if any(r["cores"] == baseline for r in rows)
+        else f"There is no speedup, because there is no {baseline}-core run to measure it against.",
+        "<b>Set-up</b> is what is left of a part of ORCA after its iterations: starting its processes, integrals, grids and guesses.",
+        f"<b>{UNTIMED}</b> is run time that is missing from ORCA's own table of timings.",
+    ]
+    if steps.get("tddft") == "CIS iteration":
+        notes.append("<b>CIS iterations</b> give STEOM the orbitals that it starts from.")
+    if "casscf" in steps:
+        notes.append("ORCA does not time each CASSCF macro-iteration, so that time is their average, with the CASSCF set-up.")
+    if any(not r["finished"] for r in rows):
+        notes.append("<b>Hollow points</b> are runs that did not finish. Their times are the mean of the steps they did complete, "
+                     "so be careful with a run that completed only a few.")
+    if any(run.double_counted > 1 for run in runs.values()):
+        notes.append("ORCA counts the energies and gradients of numerical frequencies twice, so that time was taken off <b>Numerical frequencies</b>.")
+
+    finished = sum(r["finished"] for r in rows)
+    path.write_text(PAGE.format(
+        font=FONT, calculation=html.escape(reference.calculation), figure=figure,
+        subtitle=f"ORCA {html.escape(reference.version or '(unknown version)')}, {plural(len(rows), 'core count')}, {finished} finished",
+        summary="\n".join(f"<li>{line}</li>" for line in summarise(rows, steps)),
+        head="".join(f"<th>{title}</th>" for title, _, _ in columns),
+        body="\n".join("<tr>" + "".join(f"<td>{cell(r, c, f)}</td>" for _, c, f in columns) + "</tr>" for r in rows),
+        notes="\n".join(f"<li>{note}</li>" for note in notes),
+    ), encoding="utf-8")
+
+
+def write_csv(path, rows, runs):
+    stages = list(dict.fromkeys(stage for run in runs.values() for stage in run.stages))
+    for row in rows:
+        row.update({f"stage_s: {stage}": runs[row["cores"]].stages.get(stage) for stage in stages})
+    columns = list(rows[0])[:9] + ["run_speedup"]
+    for key in STEPS:
+        if any(f"{key}_time" in row for row in rows):
+            columns += [f"{key}_{c}" for c in ("count", "time", "std", "speedup", "steps_per_core_hour")]
+    columns += [f"stage_s: {stage}" for stage in stages]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+# ------------------------------------------------------------
+# Main driver
+# ------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="ORCA benchmarking report for any type of calculation")
+    parser.add_argument("--root", default="orca_benchmarking", help="folder that holds the <N>cores folders (default: orca_benchmarking)")
+    parser.add_argument("--out", default="report", help="folder to write the report to (default: report)")
+    parser.add_argument("--baseline", type=int, default=1, metavar="CORES", help="core count that speedups are measured against (default: 1)")
+    parser.add_argument("--no-sacct", action="store_true", help="do not ask SLURM for CPU efficiency and memory")
+    args = parser.parse_args()
+
+    root = Path(args.root)
+    if not root.is_dir():
+        sys.exit(f"❌ {root}/ not found. Run from the directory ABOVE orca_benchmarking/, or give --root")
+    paths = find_runs(root)
+    if not paths:
+        sys.exit(f"❌ No <N>cores/orca.out files in {root}/")
+
+    runs, skipped = {}, []
+    for cores, path in tqdm(paths.items(), desc="Reading ORCA outputs"):
+        run = parse_orca_output(path)
+        if run.steps or run.stages:
+            runs[cores] = run
+        else:
+            skipped.append(f"{path}: no timings in this file")
+        if run.processes != cores:
+            print(f"⚠️  {path} ran on {run.processes} processes, not {cores}")
+    if not runs:
+        sys.exit("❌ None of the ORCA outputs has any timings yet")
+
+    reference = check_same_calculation(runs)
+    print(f"🔍 Calculation: {reference.calculation}")
+    if len({run.version for run in runs.values()}) > 1:
+        print("⚠️  These runs used different versions of ORCA, so their times may not be comparable")
+
+    slurm = {}
+    if not args.no_sacct:
+        jobs = find_job_ids(root)
+        for cores in runs:
+            try:
+                slurm[cores] = parse_sacct_data(run_sacct(jobs[cores], cores))
+            except KeyError:
+                print(f"⚠️  No SLURM record for {cores} cores, so no CPU efficiency or memory")
+            except (OSError, ValueError, IndexError, TypeError) as error:
+                print(f"⚠️  sacct failed ({error}). Use --no-sacct to leave out CPU efficiency and memory")
+                break
+            except Exception as error:          # sacct itself returned an error
+                print(f"⚠️  sacct failed for {cores} cores: {error}")
+
+    rows = [make_row(cores, run, slurm.get(cores)) for cores, run in runs.items()]
+    if not add_speedups(rows, args.baseline):
+        print(f"⚠️  No {args.baseline}-core run, so there are no speedups. Choose another with --baseline")
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    write_html(out / "orca_benchmark_results.html", rows, runs, reference, args.baseline)
+    write_csv(out / "results.csv", rows, runs)
+    if skipped:
+        (out / "skipped.txt").write_text("\n".join(skipped) + "\n")
+
+    timed = [run.coverage for run in runs.values() if run.coverage is not None]
+    if timed:
+        low, high = f"{min(timed):.0f}", f"{max(timed):.0f}"
+        print(f"⏱️  ORCA's timings account for {low if low == high else f'{low} to {high}'}% of the run time")
+    print(f"✅ {plural(len(rows), 'run')} reported, {len(skipped)} skipped. Open {out / 'orca_benchmark_results.html'}")
+
+
+if __name__ == "__main__":
+    main()
