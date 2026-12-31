@@ -8,7 +8,7 @@
 #       - whole job: run time, speedup, core-hours
 #       - where the time went, stage by stage
 #       - each repeated step: time, speedup, steps per core-hour
-#   * Adds CPU efficiency and memory from SLURM (sacct)
+#   * Adds CPU efficiency and memory from SLURM (sacct) or PBS (qstat)
 #   * Writes one interactive HTML page and a CSV file
 #
 # orca-benchmark-report-opt (report_opt.py) is the older report. It
@@ -20,6 +20,7 @@ import csv
 import html
 import re
 import statistics
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,6 +28,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from tqdm import tqdm
 
+from .pbs import JOB_ID_FILE, pbs_usage
 from .report_opt import SLURM_FILE_REGEX, parse_sacct_data, run_sacct
 from .timings import STEPS, UNTIMED, parse_orca_output
 
@@ -64,6 +66,27 @@ def find_job_ids(root):
             cores, jobid = int(m.group(2)), int(m.group(1))
             jobs[cores] = max(jobid, jobs.get(cores, 0))
     return jobs
+
+
+def collect_usage(root, runs):
+    """
+    Return {cores: (elapsed s, CPU s, memory GB)} from PBS or SLURM.
+
+    A run that has a PBS job id in its folder ran on PBS. The others ran on SLURM.
+    """
+    jobs, usage = find_job_ids(root), {}
+    for cores in runs:
+        folder = root / f"{cores}cores"
+        try:
+            if (folder / JOB_ID_FILE).is_file():
+                usage[cores] = pbs_usage(folder)
+            elif cores in jobs:
+                usage[cores] = parse_sacct_data(run_sacct(jobs[cores], cores))
+            else:
+                print(f"⚠️  No SLURM or PBS job found for {cores} cores, so no CPU efficiency or memory")
+        except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError) as error:
+            print(f"⚠️  No CPU efficiency or memory for {cores} cores: {error}")
+    return usage
 
 
 def same_calculation(run, reference):
@@ -104,7 +127,7 @@ def step_names(rows, reference):
     return names
 
 
-def make_row(cores, run, slurm):
+def make_row(cores, run, usage):
     """Put the timings of one run into a flat dictionary (one row of the CSV)."""
     row = {
         "cores": cores,
@@ -117,8 +140,8 @@ def make_row(cores, run, slurm):
         "cpu_eff": None,
         "rss_gb": None,
     }
-    if slurm:
-        elapsed, cpu, row["rss_gb"] = slurm
+    if usage:
+        elapsed, cpu, row["rss_gb"] = usage
         row["cpu_eff"] = cpu / (elapsed * cores) * 100.0 if elapsed else None
 
     for key, times in run.steps.items():
@@ -172,9 +195,9 @@ def group_stages(runs):
 
 
 def build_figure(rows, runs, steps, baseline):
-    """One row of plots for the whole job, its stages, SLURM usage, and each step."""
+    """One row of plots for the whole job, its stages, CPU and memory use, and each step."""
     whole_job = any(r["run_time_s"] for r in rows)
-    slurm = any(r["cpu_eff"] is not None for r in rows)
+    usage = any(r["cpu_eff"] is not None for r in rows)
     stages, stage_data = group_stages(runs)
 
     base = next((r for r in rows if r["cores"] == baseline), None)
@@ -188,8 +211,8 @@ def build_figure(rows, runs, steps, baseline):
         layout.append("job")
     if stage_data:
         layout.append("stages")
-    if slurm:
-        layout.append("slurm")
+    if usage:
+        layout.append("usage")
     layout += list(steps)
 
     specs, titles = [], []
@@ -197,9 +220,9 @@ def build_figure(rows, runs, steps, baseline):
         if name == "stages":
             specs.append([{"colspan": last}] + [None] * (last - 1))
             titles.append("<b>Where the time went</b> (% of the run time)")
-        elif name == "slurm":
+        elif name == "usage":
             specs.append([{}, {}] + [None] * (last - 2))
-            titles += ["<b>CPU efficiency</b> (%)", "<b>Memory</b>, max RSS (GB)"]
+            titles += ["<b>CPU efficiency</b> (%)", "<b>Memory</b>, most used (GB)"]
         else:
             title = "Whole job" if name == "job" else steps[name]
             specs.append([{}] * last)
@@ -241,7 +264,7 @@ def build_figure(rows, runs, steps, baseline):
             fig.update_yaxes(range=[0, 100], row=i, col=1)
             fig.update_xaxes(type="category", title_text="Number of cores", row=i, col=1)
             continue
-        if name == "slurm":
+        if name == "usage":
             line(i, 1, "cpu_eff", unit=" %")
             line(i, 2, "rss_gb", unit=" GB")
             fig.update_yaxes(range=[0, 105], row=i, col=1)
@@ -260,7 +283,7 @@ def build_figure(rows, runs, steps, baseline):
                 line(i, 2, f"{step}_speedup", unit=" times faster", ideal=lambda c: c / baseline)
                 # The ideal line leaves the plot, so that the measured speedups fill it
                 fig.update_yaxes(range=[0, 1.25 * max(speedups)], row=i, col=2)
-        for col in range(1, 3 if name == "slurm" else last + 1):
+        for col in range(1, 3 if name == "usage" else last + 1):
             fig.update_xaxes(title_text="Number of cores", range=[0, max_cores * 1.05], row=i, col=col)
 
     fig.update_xaxes(showgrid=False, linecolor=GREY, ticks="outside", tickcolor=GREY)
@@ -420,7 +443,8 @@ def main():
     parser.add_argument("--root", default="orca_benchmarking", help="folder that holds the <N>cores folders (default: orca_benchmarking)")
     parser.add_argument("--out", default="report", help="folder to write the report to (default: report)")
     parser.add_argument("--baseline", type=int, default=1, metavar="CORES", help="core count that speedups are measured against (default: 1)")
-    parser.add_argument("--no-sacct", action="store_true", help="do not ask SLURM for CPU efficiency and memory")
+    parser.add_argument("--no-usage", "--no-sacct", dest="no_usage", action="store_true",
+                        help="do not ask SLURM or PBS for CPU efficiency and memory")
     args = parser.parse_args()
 
     root = Path(args.root)
@@ -447,21 +471,8 @@ def main():
     if len({run.version for run in runs.values()}) > 1:
         print("⚠️  These runs used different versions of ORCA, so their times may not be comparable")
 
-    slurm = {}
-    if not args.no_sacct:
-        jobs = find_job_ids(root)
-        for cores in runs:
-            try:
-                slurm[cores] = parse_sacct_data(run_sacct(jobs[cores], cores))
-            except KeyError:
-                print(f"⚠️  No SLURM record for {cores} cores, so no CPU efficiency or memory")
-            except (OSError, ValueError, IndexError, TypeError) as error:
-                print(f"⚠️  sacct failed ({error}). Use --no-sacct to leave out CPU efficiency and memory")
-                break
-            except Exception as error:          # sacct itself returned an error
-                print(f"⚠️  sacct failed for {cores} cores: {error}")
-
-    rows = [make_row(cores, run, slurm.get(cores)) for cores, run in runs.items()]
+    usage = {} if args.no_usage else collect_usage(root, runs)
+    rows = [make_row(cores, run, usage.get(cores)) for cores, run in runs.items()]
     if not add_speedups(rows, args.baseline):
         print(f"⚠️  No {args.baseline}-core run, so there are no speedups. Choose another with --baseline")
 

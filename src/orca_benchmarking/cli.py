@@ -4,6 +4,8 @@ import os
 import shutil
 import re
 
+from .pbs import create_pbs_scripts
+
 # ------------------------------------------------------------
 # Parse core ranges including stepped syntax
 # e.g. 1-10,12-20%2,24-100%4
@@ -93,24 +95,40 @@ def copy_support_data(src_folder, dest_folder):
 
 
 # ------------------------------------------------------------
-# Parse include file (SBATCH lines + ORCA version)
+# Parse include file (SBATCH or PBS lines + how to load ORCA)
+#
+# Returns (scheduler, its lines, shell lines that load ORCA). The scheduler is
+# the one that the lines are written for.
 # ------------------------------------------------------------
 def parse_include_file(path):
     sbatch_lines = []
-    orca_version = None
+    pbs_lines = []
+    setup_lines = []
 
     with open(path, "r") as f:
         for line in f:
             stripped = line.strip()
             if stripped.startswith("#SBATCH"):
                 sbatch_lines.append(stripped)
+            if stripped.startswith("#PBS"):
+                # SLURM allows a comment at the end of these lines, but PBS may not
+                pbs_lines.append(stripped.split(" #")[0].rstrip())
             if stripped.lower().startswith("orca version:"):
-                orca_version = stripped.split(":", 1)[1].strip()
+                setup_lines.append("module load " + stripped.split(":", 1)[1].strip())
+            if stripped.lower().startswith("orca setup:"):
+                setup_lines.append(stripped.split(":", 1)[1].strip())
 
-    if not orca_version:
-        raise ValueError("Include file MUST contain: ORCA version: ORCA/<version>")
+    if not setup_lines:
+        raise ValueError(
+            "Include file MUST contain: ORCA version: ORCA/<version>\n"
+            "or, without environment modules: ORCA setup: <shell command that loads ORCA>"
+        )
+    if sbatch_lines and pbs_lines:
+        raise ValueError("Include file has both #SBATCH and #PBS lines. Use one scheduler per file.")
 
-    return sbatch_lines, orca_version
+    if pbs_lines:
+        return "pbs", pbs_lines, setup_lines
+    return "slurm", sbatch_lines, setup_lines
 
 
 # ------------------------------------------------------------
@@ -119,7 +137,7 @@ def parse_include_file(path):
 def create_array_submit_script(
     path,
     sbatch_lines,
-    orca_version,
+    setup_lines,
     array_string,
     max_cores,
     mem_per_cpu,
@@ -174,11 +192,12 @@ cp -r orca.inp input.xyz ${TMP_PATH}
 cd ${TMP_PATH}
 """
 
+    setup = "\n".join(setup_lines)
     section3 = f"""
 # ------------------------------------------------------------
 # 3) LOAD ORCA MODULE
 # ------------------------------------------------------------
-module load {orca_version}
+{setup}
 """
 
     section4 = r"""
@@ -202,13 +221,17 @@ $orca_exe orca.inp > ${OUTPUTDIR}/orca.out
 # ------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate ORCA benchmarking folders + SLURM array job."
+        description="Generate ORCA benchmarking folders and their SLURM or PBS jobs."
     )
     parser.add_argument("orca_input")
-    parser.add_argument("include_file")
+    parser.add_argument("include_file", help="#SBATCH or #PBS lines, and how to load ORCA. The lines decide the scheduler")
     parser.add_argument("--cores", required=True)
     parser.add_argument("--copy-data")
     parser.add_argument("--mem-per-cpu", required=True)
+    parser.add_argument(
+        "--pbs-cpus-per-core", type=int, default=1, metavar="N",
+        help="PBS only: ncpus to ask for per core (default 1). Use 2 if PBS counts hardware threads",
+    )
 
     args = parser.parse_args()
 
@@ -217,7 +240,7 @@ def main():
     max_cores = max(core_list)
     maxcore_mb = convert_memory_to_mb(args.mem_per_cpu)
 
-    sbatch_lines, orca_version = parse_include_file(args.include_file)
+    scheduler, directives, setup_lines = parse_include_file(args.include_file)
 
     bench_root = "orca_benchmarking"
     os.makedirs(bench_root, exist_ok=True)
@@ -238,11 +261,19 @@ def main():
 
         print(f"✅ Created folder: {folder}")
 
+    if scheduler == "pbs":
+        submit_path = create_pbs_scripts(
+            bench_root, core_list, directives, setup_lines, maxcore_mb, args.pbs_cpus_per_core
+        )
+        print(f"\n✅ PBS job scripts written. Submit them with: {submit_path}")
+        print("✅ Done.")
+        return
+
     submit_path = os.path.join(bench_root, "submit_array.sl")
     create_array_submit_script(
         submit_path,
-        sbatch_lines,
-        orca_version,
+        directives,
+        setup_lines,
         array_string,
         max_cores,
         args.mem_per_cpu,

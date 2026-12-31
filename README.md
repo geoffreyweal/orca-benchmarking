@@ -1,15 +1,16 @@
 # ORCA Benchmarking Toolkit
 
-A command-line tool for generating **SLURM array jobs** and input directories
-to benchmark **ORCA** quantum chemistry calculations across CPU core counts.
+A command-line tool for generating **SLURM** or **PBS** jobs and input directories
+to benchmark **ORCA** quantum chemistry calculations across CPU core counts, and for
+reporting the results.
 
 ## Features
 
-- SLURM array jobs (`--array=64-128%4`)
+- SLURM array jobs (`--array=64-128%4`), or one PBS job per core count
 - Per-core ORCA input generation
 - Automatic `%PAL NPROCS` and `%MAXCORE` patching
-- TMPDIR staging with persistent output handling
-- Clean, documented `submit_array.sl` generation
+- TMPDIR staging with persistent output handling (SLURM)
+- Clean, documented job scripts
 - A report for any type of ORCA calculation: DFT, TD-DFT, MP2, coupled cluster,
   EOM/STEOM and CASSCF, including gradients, geometry steps and frequencies
 
@@ -61,6 +62,49 @@ where `ORCA_benchmarking_submit_include.txt` is
 ORCA version: ORCA/6.1.0-f.0-OpenMPI-4.1.5
 ```
 
+Then submit the array job from inside `orca_benchmarking/`:
+
+```sh
+cd orca_benchmarking && sbatch submit_array.sl
+```
+
+### Using PBS
+
+The include file decides the scheduler: write `#PBS` lines in it instead of
+`#SBATCH` lines, for example:
+
+```sh
+#PBS -q shortq
+#PBS -l walltime=02:00:00
+#PBS -l place=excl # Keeps other jobs off the node, for cleaner timings. You may be charged for the whole node.
+ORCA version: ORCA/6.1.0-f.0-OpenMPI-4.1.5
+```
+
+Run `orca-benchmark` as above, then submit the jobs:
+
+```sh
+./orca_benchmarking/submit_all.sh          # every core count
+./orca_benchmarking/submit_all.sh 4 8 16   # only these
+```
+
+- **Each core count is a job of its own**, `<N>cores/submit.pbs`, which asks for only
+  the cores and memory that it uses. Leave `select`, `ncpus` and `mem` out of the
+  include file, because the tool sets them.
+- **`--pbs-cpus-per-core 2`** is needed if your PBS counts hardware threads as
+  `ncpus`, so that a core is two of them. The default is 1.
+- **ORCA runs in the `<N>cores` folder**, and its temporary files are deleted when the
+  job ends, also if it reaches its time limit.
+
+### Loading ORCA without environment modules
+
+`ORCA version: X` runs `module load X`. If ORCA is loaded another way, give the shell
+commands instead, one per line. This works for both schedulers:
+
+```sh
+ORCA setup: . /path/to/spack/share/spack/setup-env.sh
+ORCA setup: spack load orca
+```
+
 ---
 
 ## Analysing Benchmark Results
@@ -82,8 +126,8 @@ timings that belong to it. It writes to `report/`:
 
 ### What is timed
 
-**Whole job:** run time, speedup and core-hours, and which part of ORCA the time
-went to. ORCA's table of timings at the end of the output gives the total for each
+**Whole job:** run time, speedup and core-hours, CPU efficiency and memory from SLURM
+or PBS, and which part of ORCA the time went to. ORCA's table of timings at the end of the output gives the total for each
 part. The report also shows how much of the run time that table leaves out.
 
 **Repeated steps:** for each step that your calculation has, the report shows the
@@ -117,8 +161,12 @@ which is often smaller than the fastest one.
   possible to benchmark a long calculation without finishing it.
 - **ORCA leaves some time out of its table**, mostly the pauses between its programs
   and between geometry steps. The report shows it as "Not reported by ORCA". In our
-  tests it was at most 1% for DLPNO-CCSD(T), 4 to 14% for DFT and TD-DFT
+  tests it was at most 1% for DLPNO-CCSD(T), 1 to 14% for DFT and TD-DFT
   optimisations, and up to 20% for jobs of about a minute.
+
+- **PBS forgets finished jobs**, often after a week or two. The report saves what each
+  job used in `<N>cores/pbs_usage.json` the first time it reads it, so run the report
+  before then.
 
 ### Options
 
@@ -127,14 +175,14 @@ which is often smaller than the fastest one.
 | `--root FOLDER` | Folder that holds the `<N>cores` folders (default `orca_benchmarking`) |
 | `--out FOLDER` | Folder to write the report to (default `report`) |
 | `--baseline CORES` | Measure speedup against this core count (default 1). Use it when a 1-core run would take too long |
-| `--no-sacct` | Leave out CPU efficiency and memory, for example on a computer without SLURM |
+| `--no-usage` | Leave out CPU efficiency and memory, for example on a computer without SLURM or PBS (`--no-sacct` also works) |
 
 ---
 
 ## The SCF and Geometry Report
 
 `orca-benchmark-report-opt` is the earlier report. It covers DIIS, SOSCF and
-geometry steps only, and still works as before.
+geometry steps only, needs SLURM, and still works as before.
 
 ### Directory layout requirement
 
